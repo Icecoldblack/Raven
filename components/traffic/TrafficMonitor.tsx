@@ -43,13 +43,13 @@ const MAX_RESULTS = 30;
 
 // The GDOT token on the .m3u8 URL lives ~2min; re-resolve well before it dies.
 const TOKEN_REFRESH_MS = 80_000;
-const RETRY_MS = 8_000;
+const RETRY_MS = 6_000;
 /** Give up auto-reconnect after this many failures so offline cams don't loop forever. */
 const MAX_AUTO_RETRIES = 3;
 /** If nothing is actually decoding by then, treat the stream as unavailable. */
-const CONNECT_TIMEOUT_MS = 18_000;
+const CONNECT_TIMEOUT_MS = 14_000;
 /** After "playing", check for a blank / zero-size frame. */
-const BLACK_CHECK_MS = 5_000;
+const BLACK_CHECK_MS = 4_000;
 
 type Stations = { ambulance: Station | null; police: Station | null; fire: Station | null };
 
@@ -106,6 +106,28 @@ export function TrafficMonitor() {
     document.title = openCount > 0 ? `ALERT (${openCount}) · Hawk` : "GDOT traffic cam · Hawk";
   }, [openCount]);
 
+  // Deep-link: /traffic?viewId=20926 selects that camera immediately.
+  useEffect(() => {
+    const raw = new URLSearchParams(window.location.search).get("viewId");
+    const id = Number(raw);
+    if (!Number.isInteger(id) || id <= 0) return;
+    setCamera((cur) =>
+      cur.viewId === id
+        ? cur
+        : {
+            ...DEFAULT_CAMERA,
+            viewId: id,
+            name: `cam-${id}`,
+            location: `GDOT view ${id}`,
+            roadway: "",
+            direction: "",
+            area: "",
+            lat: DEFAULT_CAMERA.lat,
+            lon: DEFAULT_CAMERA.lon,
+          },
+    );
+  }, []);
+
   // Load the trimmed camera list once for the picker.
   useEffect(() => {
     fetch("/api/gdot511/cameras")
@@ -118,9 +140,11 @@ export function TrafficMonitor() {
         if (d.cameras?.length) {
           setCameras(d.cameras);
           setCamerasError(null);
-          // Prefer the live record for the default camera if the list has it.
-          const match = d.cameras.find((c) => c.viewId === DEFAULT_VIEW_ID);
-          if (match) setCamera((cur) => (cur.viewId === DEFAULT_VIEW_ID ? match : cur));
+          // Prefer the live record for the selected / default camera if the list has it.
+          setCamera((cur) => {
+            const match = d.cameras!.find((c) => c.viewId === cur.viewId);
+            return match ?? cur;
+          });
         } else {
           setCamerasError("Camera list came back empty.");
         }
