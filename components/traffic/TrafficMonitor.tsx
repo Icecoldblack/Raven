@@ -44,6 +44,12 @@ const MAX_RESULTS = 30;
 // The GDOT token on the .m3u8 URL lives ~2min; re-resolve well before it dies.
 const TOKEN_REFRESH_MS = 80_000;
 const RETRY_MS = 8_000;
+/** Give up auto-reconnect after this many failures so offline cams don't loop forever. */
+const MAX_AUTO_RETRIES = 3;
+/** If nothing is actually decoding by then, treat the stream as unavailable. */
+const CONNECT_TIMEOUT_MS = 18_000;
+/** After "playing", check for a blank / zero-size frame. */
+const BLACK_CHECK_MS = 5_000;
 
 type Stations = { ambulance: Station | null; police: Station | null; fire: Station | null };
 
@@ -53,6 +59,11 @@ export function TrafficMonitor() {
   const [playing, setPlaying] = useState(false);
   const [armed, setArmed] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
+  /** True when we've stopped auto-retrying — camera is offline or unreachable. */
+  const [streamDead, setStreamDead] = useState(false);
+  /** Bumped by the Retry button to remount the player effect. */
+  const [streamRetry, setStreamRetry] = useState(0);
+  const [camerasError, setCamerasError] = useState<string | null>(null);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [flashKey, setFlashKey] = useState(0);
   const [now, setNow] = useState(0);
@@ -98,46 +109,170 @@ export function TrafficMonitor() {
   // Load the trimmed camera list once for the picker.
   useEffect(() => {
     fetch("/api/gdot511/cameras")
-      .then((r) => r.json())
-      .then((d: { cameras?: GdotCameraOption[] }) => {
+      .then(async (r) => {
+        const d = (await r.json()) as { cameras?: GdotCameraOption[]; error?: string };
+        if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+        return d;
+      })
+      .then((d) => {
         if (d.cameras?.length) {
           setCameras(d.cameras);
+          setCamerasError(null);
           // Prefer the live record for the default camera if the list has it.
           const match = d.cameras.find((c) => c.viewId === DEFAULT_VIEW_ID);
           if (match) setCamera((cur) => (cur.viewId === DEFAULT_VIEW_ID ? match : cur));
+        } else {
+          setCamerasError("Camera list came back empty.");
         }
       })
-      .catch(() => null);
+      .catch((e: unknown) => {
+        setCamerasError(e instanceof Error ? e.message : "Could not load camera list");
+      });
   }, []);
 
   // Attach the GDOT HLS stream. Tokens expire ~2min, so re-resolve the URL on a
-  // timer and whenever hls.js hits a fatal error (usually that same expiry).
+  // timer. Failures auto-retry a few times, then stop so offline cams don't
+  // leave people staring at a black screen forever.
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
     const viewId = camera.viewId;
     setPlaying(false);
     setStreamError(null);
+    setStreamDead(false);
+
     let destroyed = false;
     let hls: Hls | null = null;
     let timer: number | undefined;
+    let connectTimer: number | undefined;
+    let blackTimer: number | undefined;
+    let failures = 0;
+    let sawPlaying = false;
+    const abort = new AbortController();
     const native = video.canPlayType("application/vnd.apple.mpegurl") !== "";
 
-    async function load() {
+    function clearTimer() {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    }
+
+    function clearConnectWatch() {
+      if (connectTimer !== undefined) {
+        window.clearTimeout(connectTimer);
+        connectTimer = undefined;
+      }
+    }
+
+    function clearBlackWatch() {
+      if (blackTimer !== undefined) {
+        window.clearTimeout(blackTimer);
+        blackTimer = undefined;
+      }
+    }
+
+    function schedule(ms: number, fn: () => void) {
+      clearTimer();
+      timer = window.setTimeout(fn, ms);
+    }
+
+    function markDead(message: string) {
+      if (destroyed) return;
+      clearTimer();
+      clearConnectWatch();
+      clearBlackWatch();
+      setPlaying(false);
+      setStreamDead(true);
+      setStreamError(message);
+      const el = videoRef.current;
+      if (el) {
+        try {
+          el.pause();
+        } catch {
+          /* ignore */
+        }
+        el.removeAttribute("src");
+        el.load();
+      }
+      hls?.destroy();
+      hls = null;
+    }
+
+    function fail(message: string, autoRetry: boolean) {
+      if (destroyed) return;
+      failures += 1;
+      clearConnectWatch();
+      clearBlackWatch();
+      if (!autoRetry || failures > MAX_AUTO_RETRIES) {
+        markDead(message.replace(/Retrying…$/, "Try another camera, or tap Retry."));
+        return;
+      }
+      setPlaying(false);
+      setStreamError(message);
+      hls?.destroy();
+      hls = null;
+      schedule(RETRY_MS, () => void load(false));
+    }
+
+    function armConnectWatch() {
+      clearConnectWatch();
+      connectTimer = window.setTimeout(() => {
+        if (destroyed || sawPlaying) return;
+        fail("Stream timed out — camera may be offline. Retrying…", true);
+      }, CONNECT_TIMEOUT_MS);
+    }
+
+    function onNativeError() {
+      fail("Could not play this camera stream. Retrying…", true);
+    }
+
+    function onVideoPlaying() {
+      if (destroyed) return;
+      sawPlaying = true;
+      clearConnectWatch();
+      // GDOT can serve a valid playlist that still decodes to a blank frame.
+      clearBlackWatch();
+      blackTimer = window.setTimeout(() => {
+        if (destroyed || !video) return;
+        if (!video.videoWidth || isNearBlackFrame(video)) {
+          fail("Camera is online but sending no picture. Retrying…", true);
+        }
+      }, BLACK_CHECK_MS);
+    }
+
+    async function load(isRefresh = false) {
+      if (destroyed) return;
+      clearTimer();
+      if (!isRefresh) {
+        sawPlaying = false;
+        armConnectWatch();
+      }
       try {
-        const res = await fetch(`/api/gdot511/video/${viewId}`, { cache: "no-store" });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const res = await fetch(`/api/gdot511/video/${viewId}`, {
+          cache: "no-store",
+          signal: abort.signal,
+        });
+        if (destroyed) return;
+        if (res.status === 404) {
+          markDead("No live stream for this camera — it may be offline.");
+          return;
+        }
+        if (!res.ok) {
+          const body = (await res.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(body?.error || `HTTP ${res.status}`);
+        }
         const { url } = (await res.json()) as { url: string };
         if (destroyed || !video) return;
-        setStreamError(null);
+
         // Route through our HLS proxy: GDOT stream hosts have inconsistent CORS
         // headers, and same-origin media keeps canvas frame-grabs untainted.
         const proxied = `/api/gdot511/hls?u=${encodeURIComponent(url)}`;
         if (native) {
-          if (video.src !== new URL(proxied, window.location.origin).href) {
-            video.src = proxied;
-            void video.play().catch(() => null);
-          }
+          video.src = proxied;
+          void video.play().catch(() => {
+            if (!destroyed) fail("Playback blocked or failed. Retrying…", true);
+          });
         } else {
           if (!hls) {
             // GDOT's streaming host is slow — default hls.js timeouts (10s) can
@@ -147,38 +282,45 @@ export function TrafficMonitor() {
               manifestLoadingTimeOut: 30000,
               levelLoadingTimeOut: 30000,
               fragLoadingTimeOut: 30000,
-              manifestLoadingMaxRetry: 6,
-              levelLoadingMaxRetry: 6,
-              fragLoadingMaxRetry: 6,
+              manifestLoadingMaxRetry: 4,
+              levelLoadingMaxRetry: 4,
+              fragLoadingMaxRetry: 4,
             });
             hls.attachMedia(video);
             hls.on(Hls.Events.MANIFEST_PARSED, () => void video.play().catch(() => null));
             hls.on(Hls.Events.ERROR, (_e, data) => {
-              if (!data.fatal) return;
-              setStreamError(`Stream error: ${data.details}. Reconnecting…`);
-              hls?.destroy();
-              hls = null;
-              timer = window.setTimeout(load, RETRY_MS);
+              if (!data.fatal || destroyed) return;
+              fail(`Stream error: ${data.details}. Retrying…`, true);
             });
           }
           hls.loadSource(proxied);
         }
-        timer = window.setTimeout(load, TOKEN_REFRESH_MS);
-      } catch {
-        if (!destroyed) {
-          setStreamError("Could not reach the GDOT stream. Retrying…");
-          timer = window.setTimeout(load, RETRY_MS);
-        }
+        // Refresh the signed URL before the JWT dies — only after a successful resolve.
+        schedule(TOKEN_REFRESH_MS, () => void load(true));
+      } catch (e) {
+        if (destroyed || (e instanceof DOMException && e.name === "AbortError")) return;
+        fail("Could not reach the GDOT stream. Retrying…", true);
       }
     }
 
+    video.addEventListener("playing", onVideoPlaying);
+    // hls.js owns its own fatal-error path; only listen on native HLS (Safari).
+    if (native) video.addEventListener("error", onNativeError);
     void load();
     return () => {
       destroyed = true;
-      window.clearTimeout(timer);
+      abort.abort();
+      clearTimer();
+      clearConnectWatch();
+      clearBlackWatch();
+      video.removeEventListener("playing", onVideoPlaying);
+      if (native) video.removeEventListener("error", onNativeError);
       hls?.destroy();
+      hls = null;
+      video.removeAttribute("src");
+      video.load();
     };
-  }, [camera.viewId]);
+  }, [camera.viewId, streamRetry]);
 
   // Point dispatch at the camera's real fixed location instead of the browser's.
   const pinGen = useRef(0);
@@ -320,10 +462,10 @@ export function TrafficMonitor() {
         </div>
       </header>
 
-      {pollError && (
+      {(pollError || camerasError) && (
         <div role="alert" className="border-b border-red/50 bg-red/15 px-4 py-2 text-center text-sm font-medium text-red-bright">
           <WarningCircle size={16} weight="bold" className="mr-1.5 inline -translate-y-px" aria-hidden />
-          {pollError}
+          {pollError || camerasError}
         </div>
       )}
 
@@ -472,13 +614,31 @@ export function TrafficMonitor() {
               {flashKey > 0 && <div key={flashKey} className="absolute inset-0 animate-flash bg-red" />}
             </div>
 
-            {!playing && (
-              <div className="absolute inset-0 grid place-items-center bg-black/70 p-6 text-center">
+            {(!playing || streamDead) && (
+              <div className="absolute inset-0 grid place-items-center bg-black/80 p-6 text-center">
                 <div className="max-w-sm">
-                  {streamError ? (
+                  {streamError || streamDead ? (
                     <>
                       <VideoCameraSlash size={40} weight="bold" className="mx-auto text-red-bright" aria-hidden />
-                      <p className="mt-3 font-medium">{streamError}</p>
+                      <p className="mt-3 font-medium">{streamError ?? "Camera unavailable"}</p>
+                      <p className="mt-1.5 text-sm text-muted">
+                        {streamDead
+                          ? "This feed isn’t reachable right now. Pick another camera from search or the map."
+                          : "Reconnecting automatically…"}
+                      </p>
+                      {streamDead && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStreamDead(false);
+                            setStreamError(null);
+                            setStreamRetry((n) => n + 1);
+                          }}
+                          className="mt-4 inline-flex h-10 cursor-pointer items-center justify-center rounded-lg bg-red px-4 text-sm font-semibold text-white transition-colors hover:bg-red-bright"
+                        >
+                          Retry this camera
+                        </button>
+                      )}
                     </>
                   ) : (
                     <p className="font-mono text-sm uppercase tracking-widest text-muted">Connecting to GDOT stream…</p>
@@ -591,6 +751,30 @@ export function TrafficMonitor() {
       </main>
     </div>
   );
+}
+
+/** Sample a tiny canvas from the video — GDOT offline cams often decode as near-black. */
+function isNearBlackFrame(video: HTMLVideoElement): boolean {
+  if (!video.videoWidth || !video.videoHeight) return true;
+  try {
+    const w = 48;
+    const h = 27;
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return false;
+    ctx.drawImage(video, 0, 0, w, h);
+    const { data } = ctx.getImageData(0, 0, w, h);
+    let sum = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      sum += data[i] + data[i + 1] + data[i + 2];
+    }
+    return sum / ((data.length / 4) * 3) < 10;
+  } catch {
+    // Tainted canvas or draw failure — don't treat as black.
+    return false;
+  }
 }
 
 function CamRow({ cam, active, suffix, onPick }: { cam: GdotCameraOption; active: boolean; suffix?: string; onPick: () => void }) {

@@ -113,19 +113,38 @@ export async function fetchGdotCameras(): Promise<GdotCamera[]> {
   return data;
 }
 
+/**
+ * One picker row per Enabled GDOT view. Disabled / offline views are skipped
+ * entirely so the UI never points at a stream that GDOT already marked dead.
+ * Multi-angle cameras (N/S/E/W) become separate selectable entries.
+ */
+export function toCameraOptions(c: GdotCamera): GdotCameraOption[] {
+  if (!c.Latitude || !c.Longitude || !c.Views?.length) return [];
+  const enabled = c.Views.filter((v) => v.Status === "Enabled");
+  if (!enabled.length) return [];
+
+  const baseName = c.Name || c.Location.split(":")[0] || `cam-${c.Id}`;
+  const area = areaFor(c.Latitude, c.Longitude);
+
+  return enabled.map((view) => {
+    const desc = view.Description?.trim() || "";
+    const multi = enabled.length > 1;
+    return {
+      viewId: view.Id,
+      name: multi ? `${baseName}-${view.Id}` : baseName,
+      roadway: c.Roadway,
+      direction: desc || c.Direction,
+      location: multi && desc ? `${c.Location || c.Roadway} · ${desc}` : c.Location || desc || c.Roadway,
+      area,
+      lat: c.Latitude,
+      lon: c.Longitude,
+    };
+  });
+}
+
+/** First Enabled view only — prefer {@link toCameraOptions} for pickers. */
 export function toCameraOption(c: GdotCamera): GdotCameraOption | null {
-  const view = c.Views.find((v) => v.Status === "Enabled") ?? c.Views[0];
-  if (!view || !c.Latitude || !c.Longitude) return null;
-  return {
-    viewId: view.Id,
-    name: c.Name || c.Location.split(":")[0] || `cam-${c.Id}`,
-    roadway: c.Roadway,
-    direction: c.Direction,
-    location: c.Location || view.Description || c.Roadway,
-    area: areaFor(c.Latitude, c.Longitude),
-    lat: c.Latitude,
-    lon: c.Longitude,
-  };
+  return toCameraOptions(c)[0] ?? null;
 }
 
 export class GdotError extends Error {
